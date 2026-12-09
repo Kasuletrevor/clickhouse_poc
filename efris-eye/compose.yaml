@@ -1,0 +1,23 @@
+services:
+  api:
+    build: ./backend
+    environment:
+      CH_HOST: clickhouse
+      CH_PORT: "8123"
+      CH_USER: ${EYE_CH_USER:-default}
+      CH_PASSWORD: ${EYE_CH_PASSWORD:-}
+      CONNECT_URL: http://debezium:8083
+    networks: [poc, eye]
+    restart: unless-stopped
+  web:
+    build: ./frontend
+    ports:
+      - "127.0.0.1:${EYE_PORT:-8095}:80"
+    networks: [eye]
+    depends_on: [api]
+    restart: unless-stopped
+networks:
+  poc:
+    external: true
+    name: cdc-clickhouse-poc_default
+  eye:
