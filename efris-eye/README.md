@@ -1,0 +1,7 @@
+# EFRIS Eye — first DEV slice
+
+Independent Compose project, using the existing external POC network. Requires the locally created analytics.vw_efrisdev_error_analytics view. Does not initialize or modify ClickHouse or Kafka.
+
+From this directory: `sudo docker compose -p efris-eye up -d --build`. The web port binds to loopback only (8095 by default); use an approved SSH tunnel or authenticated internal proxy. Set EYE_CH_USER and EYE_CH_PASSWORD in a local ignored .env for a dedicated read-only ClickHouse account before shared deployment. Never commit credentials. No authentication is implemented yet; do not expose this POC publicly.
+
+The single API worker polls shared metrics and a bounded recent-record snapshot every five seconds. SSE broadcasts complete snapshots, so reconnects recover current state but do not replay every intervening record. No synthetic data. Code 00 is classified successful; blank codes unknown; other codes provisionally failures. Counts are captured records, not unique invoices. Source health uses Kafka Connect task status and ClickHouse query availability only; Kafka lag and Oracle FRA are not yet measured. TINs are masked and raw messages/references omitted from browser payloads. Timestamp interpretation remains provisional. DM Sans is specified but not bundled; browser fallback is Arial. Production auth, incremental cursor/replay, throughput, recurring issues, dedicated DB permissions, tests and dependency locks remain future work.
