@@ -3,6 +3,7 @@ import asyncio
 import json
 import logging
 import os
+from collections import deque
 from contextlib import asynccontextmanager
 from datetime import datetime, timezone
 
@@ -17,11 +18,17 @@ MASK = "if(length(tin) > 4, concat(repeat('*', length(tin)-4), right(tin,4)), '*
 # Full identifiers are opt-in for the restricted SSH-tunnel POC only.
 DETAILS = os.getenv("EYE_INTERNAL_DETAILS", "false").lower() == "true"
 LOG = logging.getLogger("efris-eye")
-DETAIL_COLUMNS = ", tin, device_no, item_description, return_msg, seller_reference_no" if DETAILS else ""
+DETAIL_COLUMNS = """,
+    id, tin, device_no, item_description, return_msg, seller_reference_no,
+    currency_raw, create_user_id, update_user_id, source_tx_id
+""" if DETAILS else ""
 ROWS = f"""SELECT kafka_topic, kafka_partition, kafka_offset,
   toString(event_time) AS event_time, {MASK} AS masked_tin,
   return_code, {OUTCOME} AS outcome, currency_normalized AS currency,
   toString(gross_amount) AS gross_amount, toString(tax_amount) AS tax_amount
+  , toString(update_time) AS update_time, toString(source_commit_ts) AS source_commit_ts,
+  toString(toTimeZone(ingested_at, 'Africa/Kampala')) AS ingested_at,
+  operation, is_deleted, source_scn, source_commit_scn, cdc_latency_ms
   {DETAIL_COLUMNS}
   FROM {VIEW}"""
 
@@ -49,6 +56,9 @@ def collect():
         FROM {VIEW} WHERE {OUTCOME} = 'failure'
         GROUP BY return_code ORDER BY occurrences DESC LIMIT 10""")
     rows = query(ROWS + ' ORDER BY kafka_partition DESC, kafka_offset DESC LIMIT 100')
+    error_catalog = query(f"""SELECT return_code, count() AS occurrences, uniqExact(tin) AS taxpayers,
+        toString(max(event_time)) AS last_seen FROM {VIEW} WHERE {OUTCOME} = 'failure'
+        GROUP BY return_code ORDER BY occurrences DESC, return_code""")
     health = {"clickhouse": "available", "connector": "unknown", "task": "unknown"}
     try:
         url = os.getenv("CONNECT_URL", "http://debezium:8083").rstrip("/")
@@ -62,7 +72,7 @@ def collect():
             "FAILED" if any(t["state"] == "FAILED" for t in tasks) else "unknown")
     except (httpx.HTTPError, KeyError, ValueError):
         pass
-    return {"metrics": metrics, "codes": codes, "transactions": rows, "health": health,
+    return {"metrics": metrics, "codes": codes, "error_catalog": error_catalog, "transactions": rows, "health": health,
             "observed_at": datetime.now(timezone.utc).isoformat(),
             "stale": health["task"] != "RUNNING"}
 
@@ -88,15 +98,17 @@ async def lifespan(app):
     app.state.options_sequence = -100
     app.state.query_slots = asyncio.Semaphore(4)
     app.state.options_lock = asyncio.Lock()
-    task = asyncio.create_task(poll(app))
+    app.state.feed = deque(maxlen=10000)
+    app.state.feed_sequence = 0
+    app.state.feed_ready = False
+    app.state.feed_failed = True
+    tasks = [asyncio.create_task(poll(app)), asyncio.create_task(poll_feed(app))]
     try:
         yield
     finally:
-        task.cancel()
-        try:
-            await task
-        except asyncio.CancelledError:
-            pass
+        for task in tasks:
+            task.cancel()
+        await asyncio.gather(*tasks, return_exceptions=True)
 
 app = FastAPI(title="EFRIS Eye", lifespan=lifespan)
 
@@ -124,7 +136,7 @@ async def stream(request: Request):
     return StreamingResponse(generate(), media_type="text/event-stream",
         headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"})
 
-def filtered_rows(filters):
+def filtered_rows(filters, upper=None):
     clauses, params = [], {}
     for key, column in {"tin": "tin", "device": "device_no", "code": "return_code",
                         "currency": "currency_normalized", "outcome": OUTCOME}.items():
@@ -139,6 +151,9 @@ def filtered_rows(filters):
             raise HTTPException(403, "Internal details disabled")
         clauses.append("positionCaseInsensitiveUTF8(ifNull(item_description, ''), {goods:String}) > 0")
         params["goods"] = filters["goods"]
+    if upper is not None:
+        clauses.append("kafka_partition = 0 AND kafka_offset <= {upper:UInt64}")
+        params["upper"] = upper
     sql = ROWS + (" WHERE " + " AND ".join(clauses) if clauses else "")
     return query(sql + " ORDER BY kafka_partition DESC, kafka_offset DESC LIMIT 100", params)
 
@@ -173,20 +188,81 @@ async def live(request: Request):
     if not DETAILS and any(filters.get(k) for k in ("tin", "device", "goods")):
         raise HTTPException(403, "Internal details disabled")
     async def generate():
-        last = -1
+        last = None
         while not await request.is_disconnected():
-            sequence = app.state.sequence
-            if sequence != last:
+            if not app.state.feed_ready or app.state.feed_failed:
+                yield "event: unavailable\ndata: {}\n\n"
+                await asyncio.sleep(2)
+                continue
+            # Reset on first connection, filter change, or bounded replay overrun.
+            feed = app.state.feed
+            if last is None or (feed and last < feed[0][0] - 1):
+                boundary = app.state.feed_sequence
+                upper = app.state.feed_offset
                 try:
                     async with app.state.query_slots:
-                        rows = await asyncio.to_thread(filtered_rows, filters)
+                        rows = [] if upper is None else await asyncio.to_thread(filtered_rows, filters, upper)
                     yield "event: records\ndata: " + json.dumps(rows, default=str) + "\n\n"
+                    last = boundary
                 except Exception:
-                    LOG.error("Filtered collection failed")
+                    LOG.error("Filtered initial collection failed")
                     yield "event: unavailable\ndata: {}\n\n"
-                last = sequence
             else:
-                yield ": heartbeat\n\n"
+                pending = [(seq, row) for seq, row in feed if seq > last]
+                if pending:
+                    last = pending[-1][0]
+                    rows = [row for _, row in pending if matches(row, filters)]
+                    if rows:
+                        yield "event: delta\ndata: " + json.dumps(rows, default=str) + "\n\n"
+                    else:
+                        yield "event: ready\ndata: {}\n\n"
+                else:
+                    yield "event: ready\ndata: {}\n\n"
             await asyncio.sleep(2)
     return StreamingResponse(generate(), media_type="text/event-stream",
         headers={"Cache-Control": "no-store", "X-Accel-Buffering": "no"})
+
+
+def matches(row, filters):
+    for key, column in {"tin": "tin", "device": "device_no", "code": "return_code",
+                        "currency": "currency", "outcome": "outcome"}.items():
+        value = filters.get(key, "")
+        if value and value != "all" and row.get(column) != value:
+            return False
+    goods = filters.get("goods", "")
+    return not goods or goods.lower() in (row.get("item_description") or "").lower()
+
+
+async def poll_feed(app):
+    """Shared single-partition collector; read batches in ascending offset order."""
+    while True:
+        try:
+            if not app.state.feed_ready:
+                partitions = await asyncio.to_thread(query,
+                    f"SELECT DISTINCT kafka_partition FROM {VIEW}")
+                if any(row["kafka_partition"] != 0 for row in partitions):
+                    raise RuntimeError("Unsupported partition layout")
+                latest = await asyncio.to_thread(query,
+                    f"SELECT maxOrNull(kafka_offset) AS offset FROM {VIEW} WHERE kafka_partition = 0")
+                app.state.feed_offset = latest[0]["offset"]
+                # Empty source: use a separate initial query without an offset predicate.
+                app.state.feed_ready = True
+            offset = app.state.feed_offset
+            sql = ROWS + " WHERE kafka_partition = 0"
+            params = {}
+            if offset is not None:
+                sql += " AND kafka_offset > {offset:UInt64}"
+                params["offset"] = offset
+            rows = await asyncio.to_thread(query, sql + " ORDER BY kafka_offset ASC LIMIT 1000", params)
+            for row in rows:
+                if app.state.feed_offset is not None and row["kafka_offset"] <= app.state.feed_offset:
+                    continue
+                app.state.feed_offset = row["kafka_offset"]
+                app.state.feed_sequence += 1
+                app.state.feed.append((app.state.feed_sequence, row))
+            app.state.feed_failed = False
+            await asyncio.sleep(0.1 if len(rows) == 1000 else 2)
+        except Exception:
+            app.state.feed_failed = True
+            LOG.error("Incremental feed collection failed")
+            await asyncio.sleep(5)
