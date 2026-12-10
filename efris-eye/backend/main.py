@@ -137,7 +137,7 @@ async def stream(request: Request):
         headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"})
 
 def filtered_rows(filters, upper=None):
-    clauses, params = [], {}
+    clauses, params = date_clauses(filters)
     for key, column in {"tin": "tin", "device": "device_no", "code": "return_code",
                         "currency": "currency_normalized", "outcome": OUTCOME}.items():
         value = filters.get(key, "")
@@ -182,9 +182,10 @@ async def filters():
 @app.get("/api/v1/live")
 async def live(request: Request):
     filters = dict(request.query_params)
-    allowed = {"tin", "device", "code", "currency", "outcome", "goods"}
+    allowed = {"tin", "device", "code", "currency", "outcome", "goods", "start", "end"}
     if any(k not in allowed or len(v) > 200 for k, v in filters.items()):
         raise HTTPException(422, "Invalid filter")
+    date_clauses(filters)
     if not DETAILS and any(filters.get(k) for k in ("tin", "device", "goods")):
         raise HTTPException(403, "Internal details disabled")
     async def generate():
@@ -224,6 +225,14 @@ async def live(request: Request):
 
 
 def matches(row, filters):
+    if filters.get("start") or filters.get("end"):
+        if not row.get("event_time"):
+            return False
+        event = datetime.fromisoformat(row["event_time"])
+        if filters.get("start") and event < datetime.fromisoformat(filters["start"]):
+            return False
+        if filters.get("end") and event >= datetime.fromisoformat(filters["end"]):
+            return False
     for key, column in {"tin": "tin", "device": "device_no", "code": "return_code",
                         "currency": "currency", "outcome": "outcome"}.items():
         value = filters.get(key, "")
@@ -266,3 +275,89 @@ async def poll_feed(app):
             app.state.feed_failed = True
             LOG.error("Incremental feed collection failed")
             await asyncio.sleep(5)
+
+def date_clauses(filters):
+    """Absolute local EAT bounds, start inclusive and end exclusive."""
+    clauses, params, bounds = [], {}, {}
+    for key, op in (("start", ">="), ("end", "<")):
+        value = filters.get(key)
+        if not value:
+            continue
+        try:
+            dt = datetime.fromisoformat(value)
+            if dt.tzinfo is not None or len(value) < 16 or len(value) > 19 or dt.year < 1970 or dt.year > 2100:
+                raise ValueError()
+        except ValueError:
+            raise HTTPException(422, "Use local EAT date and time")
+        bounds[key] = dt
+        params[key] = dt.strftime("%Y-%m-%d %H:%M:%S")
+        clauses.append(f"event_time {op} toDateTime64({{{key}:String}}, 3, 'Africa/Kampala')")
+    if "start" in bounds and "end" in bounds and bounds["start"] >= bounds["end"]:
+        raise HTTPException(422, "End must be after start")
+    return clauses, params
+
+
+def taxpayer_data(tin, search, start, end):
+    clauses, params = date_clauses({"start": start, "end": end})
+    clauses.append("notEmpty(tin)")
+    if tin:
+        clauses.append("tin = {tin:String}")
+        params["tin"] = tin
+    elif search:
+        clauses.append("position(tin, {search:String}) > 0")
+        params["search"] = search
+    where = " WHERE " + " AND ".join(clauses)
+    source = " FROM " + VIEW + where
+    failure = f"({OUTCOME}) = 'failure'"
+    counts = f"count() AS attempts, countIf({failure}) AS failures, countIf(({OUTCOME}) = 'success') AS successes"
+    if not tin:
+        return {"directory": query(f"""SELECT tin, {counts},
+            uniqExactIf(device_no, notEmpty(device_no)) AS devices,
+            topKIf(1)(return_code, {failure}) AS dominant_errors,
+            toString(maxOrNull(event_time)) AS last_seen
+            {source} GROUP BY tin ORDER BY failures DESC, attempts DESC, tin LIMIT 500""", params)}
+    summary = query(f"""SELECT {counts},
+        uniqExactIf(device_no, notEmpty(device_no)) AS devices,
+        uniqExactIf(return_code, {failure}) AS error_codes,
+        uniqExactIf(seller_reference_no, notEmpty(seller_reference_no)) AS distinct_references,
+        toString(maxOrNull(event_time)) AS last_seen {source}""", params)[0]
+    repeated = query(f"""SELECT seller_reference_no, count() AS attempts,
+        countIf({failure}) AS failures FROM {VIEW}{where}
+        AND notEmpty(seller_reference_no) GROUP BY seller_reference_no
+        HAVING attempts > 1 ORDER BY attempts DESC, seller_reference_no LIMIT 20""", params)
+    repeated_count = query(f"""SELECT count() AS n FROM (
+        SELECT seller_reference_no FROM {VIEW}{where} AND notEmpty(seller_reference_no)
+        GROUP BY seller_reference_no HAVING count() > 1)""", params)[0]["n"]
+    summary["repeated_references"] = repeated_count
+    return {"summary": summary, "repeated": repeated,
+        "activity": query(f"""SELECT toString(event_hour) AS period, {counts}
+            {source} AND event_time IS NOT NULL GROUP BY event_hour ORDER BY event_hour DESC LIMIT 168""", params)[::-1],
+        "errors": query(f"""SELECT return_code, count() AS occurrences
+            {source} AND {failure} GROUP BY return_code ORDER BY occurrences DESC, return_code""", params),
+        "devices": query(f"""SELECT device_no, {counts}, toString(maxOrNull(event_time)) AS last_seen
+            {source} GROUP BY device_no ORDER BY failures DESC, attempts DESC LIMIT 100""", params),
+        "goods": query(f"""SELECT item_description, count() AS occurrences
+            {source} AND {failure} AND notEmpty(ifNull(item_description, ''))
+            GROUP BY item_description ORDER BY occurrences DESC LIMIT 20""", params),
+        "money": query(f"""SELECT currency_normalized AS currency, count() AS attempts,
+            toString(sumOrNull(gross_amount)) AS attempted_gross,
+            toString(sumOrNull(tax_amount)) AS attempted_tax,
+            count(gross_amount) AS gross_available, count(tax_amount) AS tax_available
+            {source} GROUP BY currency_normalized ORDER BY currency_normalized""", params)}
+
+
+@app.get("/api/v1/taxpayers")
+async def taxpayers(tin: str = "", search: str = "", start: str = "", end: str = ""):
+    if not DETAILS:
+        raise HTTPException(403, "Internal details disabled")
+    if len(tin) > 200 or len(search) > 200:
+        raise HTTPException(422, "Invalid taxpayer filter")
+    date_clauses({"start": start, "end": end})
+    try:
+        async with app.state.query_slots:
+            return await asyncio.to_thread(taxpayer_data, tin, search, start, end)
+    except HTTPException:
+        raise
+    except Exception:
+        LOG.error("Taxpayer analytics query failed")
+        raise HTTPException(503, "Taxpayer analytics unavailable")
