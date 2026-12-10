@@ -6,6 +6,7 @@ services:
       CH_PORT: "8123"
       CH_USER: ${EYE_CH_USER:-default}
       CH_PASSWORD: ${EYE_CH_PASSWORD:-}
+      EYE_INTERNAL_DETAILS: ${EYE_INTERNAL_DETAILS:-false}
       CONNECT_URL: http://debezium:8083
     networks: [poc, eye]
     restart: unless-stopped
